@@ -1,0 +1,72 @@
+name: Build DSH Intel DMG
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: intel-dmg
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: refs/tags/dsh-v0.3.0-rc.2
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v5
+      - name: Check Intel host and release
+        run: |
+          set -eu
+          test "$(uname -m)" = x86_64
+          test "$(node -p "require('./package.json').version")" = 0.3.0-rc.2
+          test "$(pnpm --version)" = 11.28.5
+          git rev-parse HEAD
+          df -h .
+      - run: pnpm install --frozen-lockfile
+      - name: Package local unsigned Intel DMG
+        run: pnpm run package:desktop:mac:x64:unsigned
+      - name: Validate DMG and Intel executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, shutil, os
+          files = [p for p in pathlib.Path('.').rglob('*.dmg') if 'node_modules' not in p.parts and p.is_file() and not p.is_symlink() and p.stat().st_size > 100*1024*1024]
+          print(files)
+          if not files: raise SystemExit('No built DMG found')
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'intel-output'
+          out.mkdir()
+          shutil.copyfile(max(files, key=lambda f:f.stat().st_mtime), out/'DSH-0.3.0-rc.2-mac-x64.dmg')
+          PY
+          cd "$RUNNER_TEMP/intel-output"
+          image=DSH-0.3.0-rc.2-mac-x64.dmg
+          mountpoint=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$image"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          apps=("$mountpoint"/*.app)
+          test "${#apps[@]}" = 1
+          contents="${apps[0]}/Contents"
+          version=$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")
+          exe=$(plutil -extract CFBundleExecutable raw "$contents/Info.plist")
+          echo "Version: $version"
+          test "$version" = 0.3.0-rc.2
+          lipo -archs "$contents/MacOS/$exe"
+          lipo -verify_arch x86_64 "$contents/MacOS/$exe"
+          shasum -a 256 "$image" | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: DSH-0.3.0-rc.2-Intel
+          path: ${{ runner.temp }}/intel-output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
