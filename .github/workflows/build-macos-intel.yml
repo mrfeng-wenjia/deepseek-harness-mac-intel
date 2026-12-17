@@ -35,7 +35,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Package local unsigned Intel DMG
         run: pnpm run package:desktop:mac:x64:unsigned
-      - name: Validate DMG and Intel executable
+      - name: Collect Intel DMG and checksum
+        id: collect
         shell: bash
         run: |
           set -euo pipefail
@@ -50,22 +51,29 @@ jobs:
           PY
           cd "$RUNNER_TEMP/intel-output"
           image=DSH-0.3.0-rc.2-mac-x64.dmg
+          shasum -a 256 "$image" | tee SHA256SUMS.txt
+      - name: Validate DMG and Intel executable
+        id: validate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          image="$RUNNER_TEMP/intel-output/DSH-0.3.0-rc.2-mac-x64.dmg"
           mountpoint=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$image"
           trap 'hdiutil detach "$mountpoint"' EXIT
+          shopt -s nullglob
           apps=("$mountpoint"/*.app)
-          test "${#apps[@]}" = 1
+          if [[ ${#apps[@]} != 1 ]]; then ls -la "$mountpoint"; echo '::error::Expected one app in DMG root'; exit 1; fi
           contents="${apps[0]}/Contents"
           version=$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")
           exe=$(plutil -extract CFBundleExecutable raw "$contents/Info.plist")
-          echo "Version: $version"
-          test "$version" = 0.3.0-rc.2
+          if [[ "$version" != 0.3.0-rc.2 ]]; then echo "::error::Unexpected version $version"; exit 1; fi
           lipo -archs "$contents/MacOS/$exe"
-          lipo -verify_arch x86_64 "$contents/MacOS/$exe"
-          shasum -a 256 "$image" | tee SHA256SUMS.txt
+          lipo "$contents/MacOS/$exe" -verify_arch x86_64
       - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
         with:
-          name: DSH-0.3.0-rc.2-Intel
+          name: ${{ steps.validate.outcome == 'success' && 'DSH-0.3.0-rc.2-Intel' || 'UNVERIFIED-DSH-Intel-debug-only' }}
           path: ${{ runner.temp }}/intel-output/
           if-no-files-found: error
           compression-level: 0
